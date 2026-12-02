@@ -28,7 +28,9 @@ Python helper scripts use `/opt/homebrew/bin/python3`.
   app's external files directory. Keep the connection retry in `TvShell`.
 - **Never lose a user's logo:** before the first write to a channel its original is saved
   (`LogoBackups.saveOriginal`). Every path that writes a new logo must go through
-  `writeKeepingOriginals` (only "restore to original" writes with `writeFiles` directly).
+  `writeKeepingOriginals` (only "restore to original" writes with `writeFiles` directly). A logo
+  that could not be read is never saved as "the channel had none" (`LogoBackups.originalFrom`); such
+  a channel is skipped, not written.
 - **Preselection stays conservative:** only `LogoMatching.isSafe` matches are preselected. Do not
   widen it without new test cases in `LogoMatchingTest`.
 - **Sources without a bundling license are never bundled** (tv-logos: none; picons: GPL-3.0); they
