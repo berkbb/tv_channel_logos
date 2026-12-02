@@ -2,7 +2,9 @@
 
 ## 1. Prerequisites
 
-- JDK 21, Android SDK with platform 37 (compileSdk 37.2) and build tools 36.
+- JDK 21, Android SDK with platform 37 (compileSdk 37.2) and build tools 36. Gradle runs on `JAVA_HOME` (or `java`
+  on the `PATH`); to pin another JDK on one machine, put `org.gradle.java.home=/path/to/jdk` in
+  `~/.gradle/gradle.properties`, not in the repository's `gradle.properties`.
 - Gradle wrapper 9.7 / AGP 9.4 (Kotlin built into AGP, Compose compiler plugin 2.2.10).
 - `local.properties` with `sdk.dir=/path/to/Android/sdk` (not committed).
 - A TV with network debugging on (Settings → Developer options), reachable with `adb connect TV:5555`.
@@ -44,12 +46,19 @@ Commands and output:
 |---------|--------|
 | `list` | one line per channel: `id \t number \t name \t inputId \t logoBytes \t serviceType \t onid \t tsid \t sid` |
 | `write ID PNG [ID PNG …]` | `OK id` or `FAIL id reason` per channel |
-| `dump ID [ID …]` | `id \t base64 PNG` for each channel that has a logo |
+| `writesum ID PNG SHA256 [ID PNG SHA256 …]` | like `write`, but the PNG is written only if its SHA-256 (lowercase hex) matches; this is what the app uses |
+| `dump ID [ID …]` | one line per channel: `id \t base64 PNG`, `NONE id` (no logo) or `FAIL id reason` (could not be read) |
 | `remove ID [ID …]` | `OK id` or `FAIL id reason`; the channel is left without a logo |
 
 PNG paths must be readable by the shell: the app puts them in its external files directory
 (`/storage/emulated/0/Android/data/com.berkbb.channellogos/files/logos`). `adb push` is not used;
-on Android 8 adbd dropped the connection during sync transfers.
+on Android 8 adbd dropped the connection during sync transfers. On Android 10 and older other apps
+with the storage permission can write that directory, hence `writesum`: the digest is of the bytes
+the app meant, and the helper writes the bytes it checked.
+
+Only `NONE` means a channel has no logo. Before a channel's first write its original is saved from
+`dump` (`LogoBackups.originalFrom`); a channel the list showed with a logo whose bytes did not come
+back, or one that got no answer (helper stopped, exit code not 0), is not written.
 
 After a write the Philips live TV app is restarted (`am force-stop org.droidtv.playtv`): it caches
 logos by URI (`ZapbarUtils: getBitmapFromUri() in cache`) and ignores the provider's change notice.

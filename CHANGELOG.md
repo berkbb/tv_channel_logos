@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **Packaging stops on a wrong signing key**: `package.sh` checks the release APK against `release-cert.sha256`
+  before anything is copied to `dist/` and exits with an error on a different key, a missing `apksigner` or a missing
+  `release-cert.sha256` (each was only a warning, with the APK already in `dist/`). While it runs, Gradle refuses the
+  debug-key fallback (`CHANNELLOGOS_REQUIRE_RELEASE_KEY=1`). For an intentional local test package,
+  `CHANNELLOGOS_ALLOW_UNVERIFIED_SIGNING=1 ./package.sh` warns instead and names the file `…-universal-UNVERIFIED.apk`.
+  `apksigner` is also found through `sdk.dir` in `local.properties`, and the script no longer ends without a message
+  when it is not found.
+- **Backup list wording**: a backup whose files agree with its checksum file now reads "SHA-256 checksums match: no
+  file is damaged" instead of "SHA-256 verified": the checksums show damage, not who made the backup.
+- `gradle.properties` no longer pins the JDK to Android Studio's macOS path; Gradle uses `JAVA_HOME` (or `java` on the
+  `PATH`), and a machine-specific `org.gradle.java.home` belongs in `~/.gradle/gradle.properties`.
+
+### Fixed
+- **A logo that could not be read was recorded as "the channel had no logo"**: before a channel's first write the app
+  saves its original, and a failed read (helper stopped, damaged reply, provider error) was stored as "no logo", so
+  "Restore Original" later deleted the logo and the real original was gone. `TvLogoTool dump` now answers every channel
+  (`id⇥base64`, `NONE id` or `FAIL id reason`), the app checks the helper's exit code, and a channel whose current logo
+  did not come back is not written at all; the result names how many were left untouched. "Back Up Logos" (and the
+  automatic backup before the first write) now says when logos could not be read instead of reporting a complete
+  backup. Originals saved by earlier versions are read as before.
+- **Rescans no longer undo manual choices**: after a write, a changed setting, ignoring a channel or plugging in a USB
+  stick, the logos picked by hand (including "no logo" and drawn logos) and the selection are kept; written channels
+  leave the selection. Before, every rescan put the automatic suggestions and preselection back, and "Write Selected"
+  could write logos that were not chosen. A selected channel whose suggestion changed on its own is deselected.
+- **Two iptv-org list downloads at once** (background refresh and "Update Logos from the Internet") no longer write the
+  same temporary file; the second waits and skips the download if the first just finished.
+
+### Security
+- **Logos staged for writing are checked** (Android 10 and older, where other apps with the storage permission can
+  write the app's external folder): each PNG is passed to the helper with the SHA-256 of the logo meant for the channel
+  (`TvLogoTool writesum`), and the helper writes only bytes that match.
+- **Restore Backup writes only images**: a backup's files (a USB stick or the TV's shared storage can hold anything)
+  are written only when they are images of a logo's size (at most 8 MB, 4096 px per side); the rest is skipped and
+  counted. Running out of memory in a task ends in the error screen instead of a crash.
+- **Bounded reads**: downloads are limited (5 MB per logo image, 32 MB per catalogue list), image files from a stick or
+  the TV's storage to 32 MB, and a very wide or very tall image (60000×200) is decoded reduced instead of at full size.
+- The self-update download uses only the last part of the asset name the server sends as its file name in the cache.
+
+---
+
 ## [1.5.0] - 2026-11-20
 
 ### Added

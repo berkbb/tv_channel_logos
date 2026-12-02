@@ -28,7 +28,7 @@ TV yet. Work through this list on the TV and note the result of each step.
 
 - [ ] Export Backup → **TV Internal Storage** ends with "saved … /sdcard/ChannelLogosBackup".
 - [ ] Export Backup → **USB Stick** ends with "saved" and a path on the stick.
-- [ ] Import Backup lists both, newest first, each "SHA-256 verified" with settings included.
+- [ ] Import Backup lists both, newest first, each "SHA-256 checksums match" with settings included.
 - [ ] Importing one applies its settings (change the theme first, then import: it comes back).
 - [ ] Damage test: on a computer, edit one PNG in the USB copy, import → "1 logo files failed
       their SHA-256 check and were skipped". Edit `manifest.tsv` → "channel list is damaged".
