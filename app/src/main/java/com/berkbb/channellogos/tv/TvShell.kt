@@ -33,6 +33,44 @@ internal fun serviceKey(onid: String?, tsid: String?, sid: String?): String? {
 }
 
 /**
+ * What reading channels' logos gave: [logos] for channels that have one, [none] for channels the
+ * TV says have no logo, [failed] for channels whose logo the TV could not hand over. An id in
+ * none of them got no answer at all (the helper stopped, or its reply was cut). Only [none] means
+ * "no logo": a failed or missing answer must never be saved as a channel's original state.
+ */
+class LogoRead(val logos: Map<Long, ByteArray>, val none: Set<Long>, val failed: Set<Long>) {
+    companion object {
+        /** The reply of `TvLogoTool dump` for [ids]; lines about other ids are ignored. */
+        internal fun parse(output: String, ids: Collection<Long>): LogoRead {
+            val asked = ids.toSet()
+            val logos = HashMap<Long, ByteArray>()
+            val none = HashSet<Long>()
+            val failed = HashSet<Long>()
+            for (line in output.lineSequence()) {
+                if (line.startsWith("NONE ")) {
+                    line.removePrefix("NONE ").trim().toLongOrNull()?.takeIf { it in asked }?.let { none += it }
+                    continue
+                }
+                if (line.startsWith("FAIL ")) {
+                    line.removePrefix("FAIL ").trim().substringBefore(' ').toLongOrNull()?.takeIf { it in asked }?.let { failed += it }
+                    continue
+                }
+                val tab = line.indexOf('\t')
+                if (tab <= 0) continue
+                val id = line.substring(0, tab).toLongOrNull()?.takeIf { it in asked } ?: continue
+                runCatching { java.util.Base64.getDecoder().decode(line.substring(tab + 1).trim()) }
+                    .onSuccess { if (it.isNotEmpty()) logos[id] = it }
+            }
+            // One answer per id: a logo wins, and an id answered both ways is not trusted as "none".
+            none -= logos.keys
+            failed -= logos.keys
+            none -= failed
+            return LogoRead(logos, none, failed)
+        }
+    }
+}
+
+/**
  * Shell access to this TV through its own adbd ("network debugging", localhost:5555). The shell
  * user may read and write every channel's logo, which no ordinary app can; the work itself is
  * done by [com.berkbb.channellogos.tool.TvLogoTool], run from this app's APK.
@@ -102,13 +140,15 @@ class TvShell(private val context: Context) : AutoCloseable {
      * Writes logos ([channel id] → PNG file). The files must be readable by the shell user, i.e.
      * in this app's external files directory ([logoDirectory]); adb's file transfer is not used
      * (on Android 8 the TV's adbd dropped the connection during every push).
-     * Returns the ids that were written.
+     * [sha256] is the lowercase hex digest of each logo. Returns the ids that were written.
      */
-    fun writeLogos(logos: Map<Long, File>, onProgress: (done: Int) -> Unit, restartTv: Boolean = true): Set<Long> {
+    fun writeLogos(logos: Map<Long, File>, sha256: Map<Long, String>, onProgress: (done: Int) -> Unit, restartTv: Boolean = true): Set<Long> {
         val written = HashSet<Long>()
         // Batches keep each command line short; a batch is redone whole after a reconnect.
-        for (batch in logos.entries.chunked(BATCH_SIZE)) {
-            val args = batch.joinToString(" ", prefix = "write ") { (id, file) -> "$id ${file.absolutePath}" }
+        // The files lie where other apps may write on Android 10 and older, so each goes with the
+        // SHA-256 of the logo meant for it and the helper writes only what matches.
+        for (batch in logos.entries.chunked(WRITE_BATCH_SIZE)) {
+            val args = batch.joinToString(" ", prefix = "writesum ") { (id, file) -> "$id ${file.absolutePath} ${sha256.getValue(id)}" }
             val response = withConnection { it.shell(tool(args)) }
             response.output.lineSequence()
                 .filter { it.startsWith("OK ") }
@@ -155,20 +195,24 @@ class TvShell(private val context: Context) : AutoCloseable {
         return packages
     }
 
-    /** The current logos of [ids] (channels without a logo are missing from the result). */
-    fun readLogos(ids: Collection<Long>): Map<Long, ByteArray> {
+    /** The current logos of [ids], and which of them have none or could not be read (see [LogoRead]). */
+    fun readLogos(ids: Collection<Long>): LogoRead {
         val logos = HashMap<Long, ByteArray>()
+        val none = HashSet<Long>()
+        val failed = HashSet<Long>()
         for (batch in ids.chunked(READ_BATCH_SIZE)) {
             val response = withConnection { it.shell(tool("dump " + batch.joinToString(" "))) }
-            for (line in response.output.lineSequence()) {
-                val tab = line.indexOf('\t')
-                if (tab <= 0) continue
-                val id = line.substring(0, tab).toLongOrNull() ?: continue
-                runCatching { android.util.Base64.decode(line.substring(tab + 1).trim(), android.util.Base64.NO_WRAP) }
-                    .onSuccess { logos[id] = it }
+            if (response.exitCode != 0) {
+                // The helper stopped part-way: nothing of this batch is trusted, least of all "no logo".
+                android.util.Log.w("ChannelLogos", "TvLogoTool dump failed (${response.exitCode}): ${response.errorOutput.take(500)}")
+                continue
             }
+            val read = LogoRead.parse(response.output, batch)
+            logos += read.logos
+            none += read.none
+            failed += read.failed
         }
-        return logos
+        return LogoRead(logos, none, failed)
     }
 
     /** Leaves [ids] without a logo. Returns the ids that were cleared. */
@@ -251,6 +295,8 @@ class TvShell(private val context: Context) : AutoCloseable {
         const val PORT = 5555
         const val TOOL_CLASS = "com.berkbb.channellogos.tool.TvLogoTool"
         const val BATCH_SIZE = 40
+        // Half of BATCH_SIZE: each entry carries a 64-character digest, and the command line stays as short as before.
+        const val WRITE_BATCH_SIZE = 20
         // Logos come back as base64 on stdout (~15 KB each); keep a reply to about 1 MB.
         const val READ_BATCH_SIZE = 60
         // Live TV with its zap bar and channel list on Philips (TP Vision) TVs; unknown names are ignored.

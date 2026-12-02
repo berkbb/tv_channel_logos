@@ -244,7 +244,7 @@ class GitHubLogoSource(private val context: Context) {
         // The catalogue changes rarely; a day-old list saves four requests on every start.
         if (!refresh && cache.exists() && System.currentTimeMillis() - cache.lastModified() < LISTING_MAX_AGE_MS) return cache.readText()
         return runCatching {
-            httpGet("https://api.github.com/repos/$REPO/contents/countries/$folder")
+            httpGet("https://api.github.com/repos/$REPO/contents/countries/$folder", MAX_INDEX_BYTES)
                 .toString(Charsets.UTF_8).also { cache.writeText(it) }
         }.getOrElse { if (cache.exists()) cache.readText() else throw it }
     }
@@ -313,7 +313,7 @@ class PiconsSource(private val context: Context) {
         val cache = File(context.filesDir, "picons-$name")
         if (!refresh && cache.exists() && System.currentTimeMillis() - cache.lastModified() < INDEX_MAX_AGE_MS) return cache.readLines()
         return runCatching {
-            httpGet("$RAW/build-source/$name").also { cache.writeBytes(it) }.toString(Charsets.UTF_8).lines()
+            httpGet("$RAW/build-source/$name", MAX_INDEX_BYTES).also { cache.writeBytes(it) }.toString(Charsets.UTF_8).lines()
         }.getOrElse { if (cache.exists()) cache.readLines() else throw it }
     }
 
@@ -394,7 +394,11 @@ class FileLogoSource {
 
     fun entries(): Map<String, LogoEntry<String>> = byKey
 
-    fun read(path: String): ByteArray = File(path).readBytes()
+    fun read(path: String): ByteArray {
+        val file = File(path)
+        check(file.length() <= MAX_FILE_BYTES) { "File larger than $MAX_FILE_BYTES bytes: $path" }
+        return file.readBytes()
+    }
 
     /**
      * USB sticks, then the TV's storage. Removable volumes are mounted under /storage next to the
@@ -456,6 +460,8 @@ class FileLogoSource {
         private val EXTENSIONS = setOf("png", "jpg", "jpeg", "webp")
         private val SKIPPED_FOLDERS = setOf("Android", "LOST.DIR", com.berkbb.channellogos.backup.LogoBackups.USB_FOLDER)
         const val MAX_DEPTH = 3
+        /** Largest image read from a stick or the TV's storage (a 12 MP photo is well below). */
+        const val MAX_FILE_BYTES = 32L * 1024 * 1024
         const val MAX_FILES = 3000
     }
 }
@@ -475,6 +481,7 @@ class IptvOrgSource(private val context: Context) {
 
     private val byKey = HashMap<String, LogoEntry<String>>()
     private var rows: List<Row>? = null
+    private val downloadLock = Any()
     private val list get() = File(context.filesDir, LIST)
 
     val size: Int get() = byKey.size
@@ -505,9 +512,12 @@ class IptvOrgSource(private val context: Context) {
 
     /** Downloads a fresh list when [stale]; used in the background. Returns whether it did. */
     fun refreshList(): Boolean {
-        if (!stale) return false
-        download()
-        return true
+        synchronized(downloadLock) {
+            // Checked under the lock: a download that just finished is not repeated.
+            if (!stale) return false
+            download()
+            return true
+        }
     }
 
     fun entries(): Map<String, LogoEntry<String>> = byKey
@@ -533,7 +543,10 @@ class IptvOrgSource(private val context: Context) {
         }
     }
 
-    private fun download() {
+    /** One at a time: the background refresh and "Update Logos from the Internet" write the same `.part` file. */
+    private fun download() = synchronized(downloadLock) { downloadList() }
+
+    private fun downloadList() {
         // Channel id → logo URL: the channel's own logo (not a feed's), raster formats only.
         val logos = HashMap<String, String>()
         stream("$API/logos.json") { reader ->
@@ -623,8 +636,26 @@ class IptvOrgSource(private val context: Context) {
 
 internal const val USER_AGENT = "tv-channel-logos"
 
-/** Downloads [url], following redirects (logo hosts often redirect). */
-internal fun httpGet(url: String): ByteArray {
+/** Largest logo image taken from the internet; real logos are far smaller. */
+internal const val MAX_IMAGE_BYTES = 5 * 1024 * 1024
+/** Largest catalogue index or file list (picons' srp.index is the biggest, a few megabytes). */
+internal const val MAX_INDEX_BYTES = 32 * 1024 * 1024
+
+/** Reads [input] to its end; fails instead of filling the memory when it holds more than [limit] bytes. */
+internal fun readLimited(input: java.io.InputStream, limit: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        check(out.size() + read <= limit) { "More than $limit bytes" }
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
+/** Downloads [url], following redirects (logo hosts often redirect); at most [limit] bytes. */
+internal fun httpGet(url: String, limit: Int = MAX_IMAGE_BYTES): ByteArray {
     var target = URL(url)
     repeat(5) {
         val connection = target.openConnection() as HttpURLConnection
@@ -634,7 +665,7 @@ internal fun httpGet(url: String): ByteArray {
         connection.setRequestProperty("User-Agent", USER_AGENT)
         try {
             when (val code = connection.responseCode) {
-                200 -> return connection.inputStream.use { it.readBytes() }
+                200 -> return connection.inputStream.use { readLimited(it, limit) }
                 301, 302, 303, 307, 308 -> target = URL(target, connection.getHeaderField("Location"))
                 else -> error("HTTP $code for $url")
             }
@@ -654,8 +685,7 @@ object LogoImage {
         // A photo picked from the TV's storage can be 12 MP: decode it reduced, still well above the box.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= WIDTH * 2 && bounds.outHeight / (sample * 2) >= HEIGHT * 2) sample *= 2
+        val sample = sampleSize(bounds.outWidth, bounds.outHeight)
         val source = BitmapFactory.decodeByteArray(png, 0, png.size, BitmapFactory.Options().apply { inSampleSize = sample })
             ?: error("Not an image")
         if (source.width == WIDTH && source.height == HEIGHT) return png
@@ -667,6 +697,29 @@ object LogoImage {
         val top = (HEIGHT - height) / 2
         Canvas(out).drawBitmap(source, null, RectF(left, top, left + width, top + height), Paint(Paint.FILTER_BITMAP_FLAG))
         return png(out)
+    }
+
+    /**
+     * How much [fit] reduces a [width]×[height] image while decoding. The side that decides the
+     * fitted size (the one further over the box) stays at least twice its share of the box; going
+     * by the other side would decode a very wide or very tall image (60000×200) at full size.
+     */
+    internal fun sampleSize(width: Int, height: Int): Int {
+        var sample = 1
+        while (width / (sample * 2) >= WIDTH * 2 || height / (sample * 2) >= HEIGHT * 2) sample *= 2
+        return sample
+    }
+
+    /** Largest logo file written unchanged (a backup's logo); [isLogo] also bounds its sides. */
+    const val MAX_LOGO_BYTES = 8 * 1024 * 1024
+    private const val MAX_LOGO_SIDE = 4096
+
+    /** Whether [bytes] are an image of a size a channel logo can have; checked before a backup's file is written as it is. */
+    fun isLogo(bytes: ByteArray): Boolean {
+        if (bytes.size > MAX_LOGO_BYTES) return false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        return bounds.outWidth in 1..MAX_LOGO_SIDE && bounds.outHeight in 1..MAX_LOGO_SIDE
     }
 
     /** [LogoQuality] issues of a downloaded logo (its original size, before [fit]). */

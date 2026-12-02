@@ -338,6 +338,21 @@ object Strings {
     val changedMark get() = t("değiştirildi", "changed", "modificat")
     val backingUp get() = t("Logolar yedekleniyor…", "Backing up logos…", "Se salvează logo-urile…")
     fun backedUp(count: Int) = t("$count logo yedeklendi.", "$count logos backed up.", "$count logo-uri salvate.")
+    fun backupIncomplete(count: Int, unread: Int) = t(
+        "Yedek eksik: $count logo yedeklendi, $unread kanalın logosu TV'den okunamadı ve yedekte yok.",
+        "The backup is incomplete: $count logos backed up, the logos of $unread channels could not be read from the TV and are not in it.",
+        "Copia este incompletă: $count logo-uri salvate, logo-urile a $unread canale nu au putut fi citite de pe televizor și lipsesc din ea."
+    )
+    fun originalUnread(count: Int) = t(
+        "$count kanala dokunulmadı: mevcut logoları okunamadığı için orijinalleri saklanamadı.",
+        "$count channels were left untouched: their current logo could not be read, so the original could not be kept.",
+        "$count canale au rămas neatinse: logo-ul lor actual nu a putut fi citit, deci originalul nu a putut fi păstrat."
+    )
+    fun notLogosSkipped(count: Int) = t(
+        "Yedekteki $count dosya kullanılabilir bir logo görüntüsü değil; bunlar atlandı.",
+        "$count files of the backup are not usable logo images and were skipped.",
+        "$count fișiere din copie nu sunt imagini de logo utilizabile și au fost omise."
+    )
     val restoring get() = t("Yedek geri yükleniyor…", "Restoring the backup…", "Se restaurează copia…")
     fun restored(count: Int, missed: Int) =
         if (missed == 0) t("$count logo geri yüklendi.", "$count logos restored.", "$count logo-uri restaurate.")
@@ -397,7 +412,7 @@ object Strings {
         "$logos logo-uri · $matched canale găsite pe acest televizor"
     )
     val settingsIncluded get() = t("ayarlar dahil", "settings included", "inclusiv setările")
-    val verifiedOk get() = t("SHA-256 doğrulandı: tüm dosyalar sağlam", "SHA-256 verified: all files intact", "SHA-256 verificat: toate fișierele sunt intacte")
+    val verifiedOk get() = t("SHA-256 özetleri tutuyor: dosyalar bozulmamış", "SHA-256 checksums match: no file is damaged", "Sumele de control SHA-256 corespund: niciun fișier nu este deteriorat")
     val notVerified get() = t("Doğrulama özeti yok (eski sürüm yedeği)", "No checksums (backup from an older version)", "Fără sume de control (copie dintr-o versiune mai veche)")
     val backupUnusable get() = t(
         "Yedeğin kanal listesi bozuk; bu yedek kullanılamaz.",

@@ -204,4 +204,13 @@ class AppUpdateCheckerTest {
         assertEquals("4.5 GB", StorageFormat.formatBytes(4_500_000_000L, java.util.Locale.ROOT))
         assertEquals(75, StorageFormat.usedPercent(2_500_000_000L, 10_000_000_000L))
     }
+
+    @Test
+    fun theDownloadStaysInTheCacheFolderWhateverTheAssetIsCalled() {
+        val cache = File("/data/cache")
+        fun asset(name: String) = AppUpdateChecker.ApkAsset(name, "https://example.invalid/a.apk", 1L, null)
+        assertEquals(File(cache, "channel-logos-v9-universal-release.apk"), AppUpdateChecker.cacheFile(cache, asset("channel-logos-v9-universal-release.apk")))
+        assertEquals(File(cache, "x-release.apk"), AppUpdateChecker.cacheFile(cache, asset("../../files/adb/x-release.apk")))
+        assertEquals(File(cache, "x-release.apk"), AppUpdateChecker.cacheFile(cache, asset("/sdcard/x-release.apk")))
+    }
 }

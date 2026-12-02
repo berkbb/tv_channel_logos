@@ -197,6 +197,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Fitted PNGs of the write waiting for confirmation, and which of them look poor. */
     private var prepared: Map<Long, ByteArray> = emptyMap()
     private var preparedPoor: Set<Long> = emptySet()
+    /** Logos the user picked by hand (null: "no logo"), kept over the suggestions of every rescan. */
+    @Volatile private var chosen: Map<Long, LogoCandidate?> = emptyMap()
+    /** The channels the last scan preselected, to tell a new preselection from one the user undid. */
+    @Volatile private var preselected: Set<Long> = emptySet()
 
     private val settingsStore = SettingsStore(application)
 
@@ -245,7 +249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.busy) return
         viewModelScope.launch {
             _state.update { it.copy(busy = true, status = Strings.downloadingUpdate(update.version, 0)) }
-            val target = File(app.cacheDir, apk.name)
+            val target = AppUpdateChecker.cacheFile(app.cacheDir, apk)
             val ok = withContext(Dispatchers.IO) {
                 runCatching { AppUpdateChecker.downloadApk(apk, target) { pct -> _state.update { it.copy(status = Strings.downloadingUpdate(update.version, pct)) } } }
                     .onFailure { Log.w(TAG, "Update download failed", it) }
@@ -466,7 +470,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val channels = result.getOrThrow()
                 val settings = _state.value.settings
                 withContext(Dispatchers.IO) { addForeignCatalogues(channels) }
-                val suggestions = withContext(Dispatchers.Default) { suggest(channels, settings) }
+                val automatic = withContext(Dispatchers.Default) { suggest(channels, settings) }
+                // The user's own picks stay over the suggestions; only those of channels that are gone are dropped.
+                val ids = channels.mapTo(HashSet()) { it.id }
+                chosen = chosen.filterKeys { it in ids }
+                val suggestions = ManualChoices.suggestions(automatic, chosen)
+                // Only safe matches are preselected; the rest wait for a look (see LogoMatching.isSafe).
+                // A channel with a pick of the user's is selected or not as the user left it.
+                val preselectedNow = if (!settings.preselectSafe) emptySet() else channels
+                    .filter { !it.hasLogo && !it.isRadio && it.id !in chosen }
+                    .mapNotNull { channel -> automatic[channel.id]?.takeIf(LogoMatching::isSafe)?.let { channel.id } }
+                    .toSet()
+                val preselectedBefore = preselected
+                preselected = preselectedNow
                 _state.update { state ->
                     state.copy(
                         channels = channels,
@@ -474,11 +490,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         changed = backups.changedIds(),
                         backupTime = backups.snapshotTime(),
                         backupCount = backups.snapshotEntries().size,
-                        // Only safe matches are preselected; the rest wait for a look (see LogoMatching.isSafe).
-                        selected = if (!settings.preselectSafe) emptySet() else channels
-                            .filter { !it.hasLogo && !it.isRadio }
-                            .mapNotNull { channel -> suggestions[channel.id]?.takeIf(LogoMatching::isSafe)?.let { channel.id } }
-                            .toSet(),
+                        selected = ManualChoices.selection(state.selected, state.suggestions, suggestions, preselectedBefore, preselectedNow),
                         noTunerChannels = channels.isEmpty(),
                         busy = false,
                         status = null
@@ -530,6 +542,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 newSelected += channel.id
             }
         }
+        chosen = chosen + newSuggestions.filterKeys { it !in state.suggestions }
         _state.update { it.copy(suggestions = newSuggestions, selected = newSelected) }
     }
 
@@ -542,11 +555,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setQuery(query: String) = _state.update { it.copy(query = query) }
 
     /** The user picked [candidate] (or nothing) for [channelId] in the picker. */
-    fun choose(channelId: Long, candidate: LogoCandidate?) = _state.update { state ->
-        if (candidate == null) {
-            state.copy(suggestions = state.suggestions - channelId, selected = state.selected - channelId)
-        } else {
-            state.copy(suggestions = state.suggestions + (channelId to candidate), selected = state.selected + channelId)
+    fun choose(channelId: Long, candidate: LogoCandidate?) {
+        chosen = chosen + (channelId to candidate)
+        _state.update { state ->
+            if (candidate == null) {
+                state.copy(suggestions = state.suggestions - channelId, selected = state.selected - channelId)
+            } else {
+                state.copy(suggestions = state.suggestions + (channelId to candidate), selected = state.selected + channelId)
+            }
         }
     }
 
@@ -614,7 +630,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!channel.hasLogo) return null
         return withContext(Dispatchers.IO) {
             runCatching {
-                val png = shellLock.withLock { shell.readLogos(listOf(channel.id)) }[channel.id] ?: return@runCatching null
+                val png = shellLock.withLock { shell.readLogos(listOf(channel.id)) }.logos[channel.id] ?: return@runCatching null
                 BitmapFactory.decodeByteArray(png, 0, png.size)?.asImageBitmap()
             }.onFailure { Log.w(TAG, "Current logo of ${channel.id}", it) }.getOrNull()
         }
@@ -693,14 +709,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelWrite()
         if (logos.isEmpty()) return
         runTask(Strings.writing(0, logos.size)) {
-            val backedUp = if (needsAutoBackup()) {
+            val snapshot = if (needsAutoBackup()) {
                 _state.update { it.copy(status = Strings.backingUp) }
-                takeSnapshot() > 0
-            } else false
-            val written = writeKeepingOriginals(logos) { done -> _state.update { it.copy(status = Strings.writing(done, logos.size)) } }
+                takeSnapshot()
+            } else null
+            val result = writeKeepingOriginals(logos) { done -> _state.update { it.copy(status = Strings.writing(done, logos.size)) } }
+            val written = result.written.size
+            // Written channels leave the selection, which is otherwise kept over the rescan that follows.
+            _state.update { it.copy(selected = it.selected - result.written) }
             val failed = logos.size - written + notPrepared
-            val message = Strings.written(written, failed) + if (backedUp) "\n\n${Strings.autoBackedUp}" else ""
-            done(message, failed = failed)
+            val unread = snapshot?.unread ?: 0
+            val message = Strings.written(written, failed) +
+                (if (result.unsaved > 0) "\n\n${Strings.originalUnread(result.unsaved)}" else "") +
+                (if (snapshot != null && snapshot.saved > 0 && unread == 0) "\n\n${Strings.autoBackedUp}" else "") +
+                (if (unread > 0) "\n\n${Strings.backupIncomplete(snapshot?.saved ?: 0, unread)}" else "")
+            done(message, failed = failed + unread)
         }
     }
 
@@ -739,13 +762,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun backupLogos() {
         val channels = _state.value.channels.filter { it.hasLogo }
         if (channels.isEmpty()) return
-        runTask(Strings.backingUp) { done(Strings.backedUp(takeSnapshot())) }
+        runTask(Strings.backingUp) {
+            val snapshot = takeSnapshot()
+            if (snapshot.unread > 0) failure(Strings.backupIncomplete(snapshot.saved, snapshot.unread)) else done(Strings.backedUp(snapshot.saved))
+        }
     }
 
-    /** Replaces the backup with every current logo; returns how many were saved. */
-    private suspend fun takeSnapshot(): Int {
+    /** [saved] logos are in the backup; [unread] channels have a logo the TV did not hand over, so the backup lacks it. */
+    private class Snapshot(val saved: Int, val unread: Int)
+
+    /** Replaces the backup with every current logo; returns how many were saved and how many could not be read. */
+    private suspend fun takeSnapshot(): Snapshot {
         val channels = _state.value.channels.filter { it.hasLogo }
-        val logos = shellLock.withLock { shell.readLogos(channels.map { it.id }) }
+        val logos = shellLock.withLock { shell.readLogos(channels.map { it.id }) }.logos
         val byChannel = channels.mapNotNull { channel -> logos[channel.id]?.let { channel to it } }.toMap()
         if (byChannel.isNotEmpty()) {
             backups.saveSnapshot(byChannel)
@@ -760,7 +789,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { Log.w(TAG, "USB backup mirror", it) }
         }
-        return byChannel.size
+        return Snapshot(byChannel.size, channels.size - byChannel.size)
     }
 
     /** This app's own folder on each USB stick, which the app may write without any permission. */
@@ -975,10 +1004,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val bad = backups.verifySnapshot().bad
             val entries = backups.snapshotEntries().filter { it.file.name !in bad }
             val matched = LogoBackups.match(entries, _state.value.channels)
-            val logos = matched.entries.associate { (channel, entry) -> channel.id to entry.file.readBytes() }
-            val written = writeKeepingOriginals(logos) { }
+            // A backup can come from a USB stick or the TV's shared storage, where anything can put
+            // files: only real images of a logo's size are written (unchanged), the rest is skipped.
+            val logos = LinkedHashMap<Long, ByteArray>()
+            var unusable = 0
+            for ((channel, entry) in matched) {
+                val png = entry.file.takeIf { it.length() <= LogoImage.MAX_LOGO_BYTES }?.readBytes()?.takeIf(LogoImage::isLogo)
+                if (png != null) logos[channel.id] = png else unusable++
+            }
+            val result = writeKeepingOriginals(logos) { }
+            val written = result.written.size
             val missed = backups.snapshotEntries().size - written
-            val message = Strings.restored(written, missed) + if (bad.isNotEmpty()) "\n\n${Strings.damagedSkipped(bad.size)}" else ""
+            val message = Strings.restored(written, missed) +
+                (if (bad.isNotEmpty()) "\n\n${Strings.damagedSkipped(bad.size)}" else "") +
+                (if (unusable > 0) "\n\n${Strings.notLogosSkipped(unusable)}" else "") +
+                (if (result.unsaved > 0) "\n\n${Strings.originalUnread(result.unsaved)}" else "")
             done(message, failed = missed)
         }
     }
@@ -996,6 +1036,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 Log.w(TAG, "Task failed", e)
                 failure(Strings.writeFailed(e.message ?: e.javaClass.simpleName))
+            } catch (e: OutOfMemoryError) {
+                // A huge file in a backup or on a stick must end in an error screen, not a crash.
+                Log.w(TAG, "Task ran out of memory", e)
+                failure(Strings.writeFailed(e.javaClass.simpleName))
             }
             val scanError = showChannels(withContext(Dispatchers.IO) { runCatching { readChannels() } })
             _state.update { it.copy(busy = false, status = null, outcome = if (result.success) scanError ?: result else result) }
@@ -1008,21 +1052,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun failure(message: String) = Outcome(false, Strings.errorTitle, "$message\n\n${Strings.errorHint}")
 
-    /** Saves the originals of channels changed for the first time, then writes [logos]. */
-    private suspend fun writeKeepingOriginals(logos: Map<Long, ByteArray>, onProgress: (Int) -> Unit): Int {
+    /** [written]: the channels that got their logo; [unsaved]: channels left alone because their original could not be kept. */
+    private class Written(val written: Set<Long>, val unsaved: Int)
+
+    /**
+     * Saves the originals of channels changed for the first time, then writes [logos]. A channel
+     * whose current logo cannot be read is not written: without its original, "Reset to Default"
+     * could only delete the logo (see LogoBackups.originalFrom).
+     */
+    private suspend fun writeKeepingOriginals(logos: Map<Long, ByteArray>, onProgress: (Int) -> Unit): Written {
         val first = logos.keys.filterNot(backups::hasOriginal)
+        val unsaved = HashSet<Long>()
         if (first.isNotEmpty()) {
             val current = shellLock.withLock { shell.readLogos(first) }
-            for (id in first) backups.saveOriginal(id, current[id])
+            val hadLogo = _state.value.channels.filter { it.hasLogo }.mapTo(HashSet()) { it.id }
+            for (id in first) {
+                when (val original = LogoBackups.originalFrom(id, current, id in hadLogo)) {
+                    is LogoBackups.Original.Present -> backups.saveOriginal(id, original.png)
+                    LogoBackups.Original.Absent -> backups.saveOriginal(id, null)
+                    null -> {
+                        Log.w(TAG, "Channel $id is not written: its current logo could not be read")
+                        unsaved += id
+                    }
+                }
+            }
         }
-        return writeFiles(logos, onProgress).size
+        return Written(writeFiles(logos - unsaved, onProgress), unsaved.size)
     }
 
     private suspend fun writeFiles(logos: Map<Long, ByteArray>, onProgress: (Int) -> Unit): Set<Long> {
         val dir = shell.logoDirectory().apply { listFiles()?.forEach { it.delete() } }
         val files = logos.mapValues { (id, png) -> File(dir, "$id.png").apply { writeBytes(png) } }
+        // Digests of the bytes meant for the TV, not of the staged files, which other apps could swap.
+        val digests = logos.mapValues { (_, png) -> LogoBackups.sha256(png) }
         return try {
-            shellLock.withLock { shell.writeLogos(files, onProgress, _state.value.settings.restartLiveTv) }
+            shellLock.withLock { shell.writeLogos(files, digests, onProgress, _state.value.settings.restartLiveTv) }
         } finally {
             dir.listFiles()?.forEach { it.delete() }
         }

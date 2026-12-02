@@ -23,8 +23,11 @@ import java.lang.reflect.Method;
  *   → one line per channel: id \t number \t name \t inputId \t logoBytes \t serviceType \t onid \t tsid \t sid
  * ... TvLogoTool write ID PNG [ID PNG ...]
  *   → "OK id" or "FAIL id reason" per channel
+ * ... TvLogoTool writesum ID PNG SHA256 [ID PNG SHA256 ...]
+ *   → like write, but the PNG is written only if its SHA-256 (lowercase hex) is the one given
  * ... TvLogoTool dump ID [ID ...]
- *   → "id \t base64 PNG" for each channel that has a logo (none: no line)
+ *   → one line per channel: "id \t base64 PNG", "NONE id" (the channel has no logo) or
+ *     "FAIL id reason" (the logo could not be read; this does not mean there is none)
  * ... TvLogoTool remove ID [ID ...]
  *   → "OK id" or "FAIL id reason" per channel; the channel is left without a logo
  * </pre>
@@ -37,6 +40,8 @@ public final class TvLogoTool {
 
     private static final String AUTHORITY = "android.media.tv";
     private static final String CALLING_PACKAGE = "com.android.shell";
+    /** Largest PNG writesum accepts; logos are a few kilobytes. */
+    private static final int MAX_LOGO_BYTES = 8 * 1024 * 1024;
 
     private TvLogoTool() {
     }
@@ -57,6 +62,10 @@ public final class TvLogoTool {
             } else if (args[0].equals("write")) {
                 for (int i = 1; i + 1 < args.length; i += 2) {
                     write(provider, args[i], args[i + 1]);
+                }
+            } else if (args[0].equals("writesum")) {
+                for (int i = 1; i + 2 < args.length; i += 3) {
+                    writeChecked(provider, args[i], args[i + 1], args[i + 2]);
                 }
             } else if (args[0].equals("dump")) {
                 for (int i = 1; i < args.length; i++) dump(provider, args[i]);
@@ -173,11 +182,49 @@ public final class TvLogoTool {
         }
     }
 
+    /**
+     * Writes [pngPath] only if its SHA-256 is [sha256]. The file lies in storage other apps can
+     * write on Android 10 and older, so it is read once and the checked bytes themselves are written.
+     */
+    private static void writeChecked(Object provider, String channelId, String pngPath, String sha256) {
+        Uri uri = Uri.parse("content://" + AUTHORITY + "/channel/" + channelId + "/logo");
+        try {
+            java.io.File file = new java.io.File(pngPath);
+            if (file.length() > MAX_LOGO_BYTES) throw new IllegalStateException("file too large");
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (InputStream in = new FileInputStream(file)) {
+                byte[] buffer = new byte[8192];
+                int n;
+                while ((n = in.read(buffer)) > 0) {
+                    bytes.write(buffer, 0, n);
+                    if (bytes.size() > MAX_LOGO_BYTES) throw new IllegalStateException("file too large");
+                }
+            }
+            byte[] png = bytes.toByteArray();
+            StringBuilder hex = new StringBuilder();
+            for (byte b : java.security.MessageDigest.getInstance("SHA-256").digest(png)) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            }
+            if (!hex.toString().equals(sha256)) throw new IllegalStateException("checksum mismatch");
+            ParcelFileDescriptor pfd = (ParcelFileDescriptor) invoke(provider, "openFile", uri, null, "w");
+            try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pfd)) {
+                out.write(png);
+            }
+            System.out.println("OK " + channelId);
+        } catch (Exception e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            System.out.println("FAIL " + channelId + " " + clean(String.valueOf(cause)));
+        }
+    }
+
     private static void dump(Object provider, String channelId) {
         Uri uri = Uri.parse("content://" + AUTHORITY + "/channel/" + channelId + "/logo");
         try {
             ParcelFileDescriptor pfd = (ParcelFileDescriptor) invoke(provider, "openFile", uri, null, "r");
-            if (pfd == null) return;
+            if (pfd == null) {
+                System.out.println("NONE " + channelId);
+                return;
+            }
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
             try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pfd)) {
                 byte[] buffer = new byte[8192];
@@ -186,9 +233,18 @@ public final class TvLogoTool {
             }
             if (bytes.size() > 0) {
                 System.out.println(channelId + "\t" + android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP));
+            } else {
+                System.out.println("NONE " + channelId);
             }
         } catch (Exception e) {
-            // no logo
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            // The provider answers FileNotFoundException for a channel without a logo; anything
+            // else is a failed read and must not be taken for "no logo".
+            if (cause instanceof java.io.FileNotFoundException) {
+                System.out.println("NONE " + channelId);
+            } else {
+                System.out.println("FAIL " + channelId + " " + clean(String.valueOf(cause)));
+            }
         }
     }
 

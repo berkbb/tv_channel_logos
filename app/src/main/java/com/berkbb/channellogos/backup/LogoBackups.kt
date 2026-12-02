@@ -2,6 +2,7 @@ package com.berkbb.channellogos.backup
 
 import android.content.Context
 import com.berkbb.channellogos.tv.Channel
+import com.berkbb.channellogos.tv.LogoRead
 import java.io.File
 
 /**
@@ -193,6 +194,26 @@ class LogoBackups(context: Context) {
                 }
             }
             return digest.digest().joinToString("") { String.format(java.util.Locale.ROOT, "%02x", it) }
+        }
+
+        fun sha256(bytes: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { String.format(java.util.Locale.ROOT, "%02x", it) }
+
+        /**
+         * What to keep as channel [id]'s original before its first write, from what [read] gave;
+         * null when its state is not known, and the channel must then not be written at all.
+         * [hadLogo] is what the channel list said. A channel that had a logo whose bytes did not
+         * come back is never recorded as "had none": "Reset to Default" would delete its logo.
+         */
+        fun originalFrom(id: Long, read: LogoRead, hadLogo: Boolean): Original? {
+            read.logos[id]?.let { return Original.Present(it) }
+            return when {
+                hadLogo -> null
+                // The TV says so itself, or refuses the read as it did when the channels were listed.
+                id in read.none || id in read.failed -> Original.Absent
+                // No answer at all (the helper stopped): unknown until the next try.
+                else -> null
+            }
         }
 
         /** A plain file name: no folders, no way out of the backup folder. */
