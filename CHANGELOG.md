@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [1.5.1] - 2026-12-02
 
 ### Changed
 - **Packaging stops on a wrong signing key**: `package.sh` checks the release APK against `release-cert.sha256`
