@@ -60,6 +60,10 @@ android {
             signingConfig = if (releaseStoreFile != null) {
                 signingConfigs.getByName("release")
             } else {
+                // package.sh sets this: a packaged release must never fall back to the debug key unnoticed.
+                if (System.getenv("CHANNELLOGOS_REQUIRE_RELEASE_KEY") == "1") {
+                    throw GradleException("Channel Logos: no release keystore (keystore.properties, CHANNELLOGOS_KEYSTORE_FILE or ~/.signing/babadogan-tv-release.p12); refusing to sign a packaged release with the debug key. For a local test package run package.sh with CHANNELLOGOS_ALLOW_UNVERIFIED_SIGNING=1.")
+                }
                 // Keeps local builds working; debug-signed APKs cannot update installed TVs
                 logger.warn("Channel Logos: no release keystore (keystore.properties, CHANNELLOGOS_KEYSTORE_FILE or ~/.signing/babadogan-tv-release.p12); signing release with the debug key.")
                 signingConfigs.getByName("debug")
